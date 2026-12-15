@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
 using Verse;
+using Verse.Sound;
 
 namespace Reminders
 {
@@ -52,6 +53,32 @@ namespace Reminders
         private string recurEveryHoursBuffer;
 
         private const int DefaultPeriod = 8 * GenDate.TicksPerHour;
+
+        private const string TitleControlName = "Reminders_EditReminder_Title";
+        private const string BodyControlName = "Reminders_EditReminder_Body";
+
+        // Not real IMGUI controls: the radio group and the checkbox cannot take keyboard focus,
+        // so the window tracks their focus itself (virtualFocus) and draws a highlight.
+        private const string UrgencyFocusName = "Reminders_EditReminder_Urgency";
+        private const string TimeModeFocusName = "Reminders_EditReminder_TimeMode";
+        private const string RecurFocusName = "Reminders_EditReminder_Recur";
+        private const string ButtonsFocusName = "Reminders_EditReminder_Buttons";
+
+        // Same order as the urgency menu, spelled out so it does not depend on dictionary order.
+        private static readonly LetterDef[] letterOrder = {
+            LetterDefOf.ThreatBig, LetterDefOf.ThreatSmall, LetterDefOf.NegativeEvent,
+            LetterDefOf.NeutralEvent, LetterDefOf.PositiveEvent,
+        };
+
+        private static readonly TimeRepresentation[] timeRepOrder = {
+            TimeRepresentation.Absolute, TimeRepresentation.Relative, TimeRepresentation.NextLoad,
+        };
+
+        // Focus stops in the order they were drawn on the last GUI pass; Tab walks this list.
+        private readonly List<string> focusOrder = new List<string>();
+        private string virtualFocus;
+        // Which of Discard / Save the keyboard has selected; Save whenever Tab enters the group.
+        private bool buttonsOnSave = true;
 
         public Window_EditReminder()
         {
@@ -151,6 +178,9 @@ namespace Reminders
 
         public override void DoWindowContents(Rect inRect)
         {
+            HandleKeyboardNavigation();
+            focusOrder.Clear();
+
             FWidgets.Label(inRect, I18n.Translate("EditReminder.Title"), font: GameFont.Medium);
             inRect.yMin += 40;
 
@@ -190,6 +220,143 @@ namespace Reminders
             DoButtons(buttonsRect);
         }
 
+        private void RegisterFocusable(string controlName)
+        {
+            focusOrder.Add(controlName);
+        }
+
+        // Widgets.TextFieldNumeric names its own control this way; mirror it so Tab can focus it.
+        private static string NumericControlName(Rect rect)
+        {
+            return "TextField" + rect.y.ToString("F0") + rect.x.ToString("F0");
+        }
+
+        // A virtual stop is registered after drawing its control and highlighted while focused.
+        private void RegisterVirtualFocusable(string focusName, Rect rect)
+        {
+            focusOrder.Add(focusName);
+            if (virtualFocus == focusName)
+            {
+                Widgets.DrawHighlightSelected(rect.ExpandedBy(2f));
+            }
+        }
+
+        // Tab / Shift+Tab moves focus between the stops drawn on the previous pass.
+        // Runs before any control is drawn, so the TextArea never receives the tab character.
+        private void HandleKeyboardNavigation()
+        {
+            var e = Event.current;
+            if (e.type == EventType.MouseDown || GUI.GetNameOfFocusedControl() != "")
+            {
+                virtualFocus = null;
+            }
+            if (e.type != EventType.KeyDown || focusOrder.Count == 0)
+            {
+                return;
+            }
+            if (virtualFocus != null && HandleVirtualFocusKey(e))
+            {
+                e.Use();
+                return;
+            }
+            var isTabKey = e.keyCode == KeyCode.Tab;
+            if (!isTabKey && e.character != '\t')
+            {
+                return;
+            }
+            if (isTabKey)
+            {
+                var count = focusOrder.Count;
+                var index = focusOrder.IndexOf(virtualFocus ?? GUI.GetNameOfFocusedControl());
+                int next;
+                if (index < 0)
+                {
+                    next = e.shift ? count - 1 : 0;
+                }
+                else
+                {
+                    next = (index + (e.shift ? -1 : 1) + count) % count;
+                }
+                MoveFocus(focusOrder[next]);
+            }
+            e.Use();
+        }
+
+        private void MoveFocus(string focusName)
+        {
+            if (focusName == UrgencyFocusName || focusName == TimeModeFocusName || focusName == RecurFocusName || focusName == ButtonsFocusName)
+            {
+                virtualFocus = focusName;
+                buttonsOnSave = true;
+                GUIUtility.keyboardControl = 0;
+            }
+            else
+            {
+                virtualFocus = null;
+                GUI.FocusControl(focusName);
+            }
+        }
+
+        private static int ArrowStep(Event e)
+        {
+            if (e.keyCode == KeyCode.LeftArrow || e.keyCode == KeyCode.UpArrow) { return -1; }
+            if (e.keyCode == KeyCode.RightArrow || e.keyCode == KeyCode.DownArrow) { return 1; }
+            return 0;
+        }
+
+        // Urgency: Left/Right changes it, Enter or Space opens the menu.
+        // Time mode: Left/Right (or Space) changes the selection. Recur: Space toggles.
+        // Discard / Save: Left/Right picks one (Save first), Enter or Space presses it.
+        private bool HandleVirtualFocusKey(Event e)
+        {
+            if (virtualFocus == UrgencyFocusName)
+            {
+                if (e.keyCode == KeyCode.Space || e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter)
+                {
+                    Find.WindowStack.Add(new FloatMenu(LetterOptions()));
+                    return true;
+                }
+                var step = ArrowStep(e);
+                if (step == 0) { return false; }
+                var index = Array.IndexOf(letterOrder, selectedLetterDef);
+                selectedLetterDef = letterOrder[(index + step + letterOrder.Length) % letterOrder.Length];
+                SoundDefOf.Tick_Tiny.PlayOneShotOnCamera();
+                return true;
+            }
+            if (virtualFocus == TimeModeFocusName)
+            {
+                int step;
+                if (e.keyCode == KeyCode.LeftArrow || e.keyCode == KeyCode.UpArrow) { step = -1; }
+                else if (e.keyCode == KeyCode.RightArrow || e.keyCode == KeyCode.DownArrow || e.keyCode == KeyCode.Space) { step = 1; }
+                else { return false; }
+                var index = Array.IndexOf(timeRepOrder, selectedTimeRep);
+                SelectTimeRep(timeRepOrder[(index + step + timeRepOrder.Length) % timeRepOrder.Length]);
+                SoundDefOf.Tick_Tiny.PlayOneShotOnCamera();
+                return true;
+            }
+            if (virtualFocus == ButtonsFocusName)
+            {
+                if (e.keyCode == KeyCode.LeftArrow || e.keyCode == KeyCode.RightArrow || e.keyCode == KeyCode.UpArrow || e.keyCode == KeyCode.DownArrow)
+                {
+                    buttonsOnSave = !buttonsOnSave;
+                    SoundDefOf.Tick_Tiny.PlayOneShotOnCamera();
+                    return true;
+                }
+                if (e.keyCode == KeyCode.Space || e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter)
+                {
+                    if (buttonsOnSave) { SaveAndClose(); } else { Close(); }
+                    return true;
+                }
+            }
+            if (virtualFocus == RecurFocusName && e.keyCode == KeyCode.Space)
+            {
+                recur = !recur;
+                (recur ? SoundDefOf.Checkbox_TurnedOn : SoundDefOf.Checkbox_TurnedOff).PlayOneShotOnCamera();
+                return true;
+            }
+            return false;
+        }
+
         private void DoLetterDefSelection(Rect rect)
         {
             var labelRect = rect;
@@ -220,6 +387,10 @@ namespace Reminders
             Text.Anchor = TextAnchor.MiddleLeft;
             Widgets.Label(selectionLabelRect, letterOptions[selectedLetterDef]);
             Text.Anchor = TextAnchor.UpperLeft;
+
+            var focusRect = buttonRect;
+            focusRect.xMax = selectionLabelRect.x + Text.CalcSize(letterOptions[selectedLetterDef]).x;
+            RegisterVirtualFocusable(UrgencyFocusName, focusRect);
         }
 
         private List<FloatMenuOption> LetterOptions()
@@ -248,6 +419,8 @@ namespace Reminders
             inputRect.height = 30;
             inputRect.width -= 16f; // Align with textarea below. 16f is reserved for scrollbar.
 
+            RegisterFocusable(TitleControlName);
+            GUI.SetNextControlName(TitleControlName);
             title = Widgets.TextField(inputRect, title);
         }
 
@@ -269,6 +442,8 @@ namespace Reminders
         {
             Rect rect2 = new Rect(0f, 0f, rect.width - 16f, Mathf.Max(Text.CalcHeight(text, rect.width) + 10f, rect.height));
             Widgets.BeginScrollView(rect, ref scrollbarPosition, rect2, true);
+            RegisterFocusable(BodyControlName);
+            GUI.SetNextControlName(BodyControlName);
             string result = Widgets.TextArea(rect2, text, readOnly);
             Widgets.EndScrollView();
             return result;
@@ -285,13 +460,11 @@ namespace Reminders
             radioRect.height = 30;
             radioRect.width = 24f + 20f + absTextLength;
 
+            var radioGroupRect = radioRect;
+
             if (FWidgets.RadioButtonLabeled(radioRect, I18n.Translate(TimeRepresentation.Absolute.ToString()), selectedTimeRep == TimeRepresentation.Absolute))
             {
-                if (selectedTimeRep != TimeRepresentation.Absolute && fireOnTick != 0)
-                {
-                    UpdateAbsoluteFieldsFromTicks(fireOnTick);
-                }
-                selectedTimeRep = TimeRepresentation.Absolute;
+                SelectTimeRep(TimeRepresentation.Absolute);
             }
 
             radioRect.x = radioRect.xMax + 20f;
@@ -299,11 +472,7 @@ namespace Reminders
 
             if (FWidgets.RadioButtonLabeled(radioRect, I18n.Translate(TimeRepresentation.Relative.ToString()), selectedTimeRep == TimeRepresentation.Relative))
             {
-                if (selectedTimeRep != TimeRepresentation.Relative && fireOnTick != 0)
-                {
-                    UpdateRelativeFieldsFromTicks(fireOnTick);
-                }
-                selectedTimeRep = TimeRepresentation.Relative;
+                SelectTimeRep(TimeRepresentation.Relative);
             }
 
             radioRect.x = radioRect.xMax + 20f;
@@ -311,9 +480,11 @@ namespace Reminders
             bool nextLoadRadioSelected = FWidgets.RadioButtonLabeled(radioRect, I18n.Translate("Reminder.NextLoad"), selectedTimeRep == TimeRepresentation.NextLoad);
             if (nextLoadRadioSelected)
             {
-                selectedTimeRep = TimeRepresentation.NextLoad;
+                SelectTimeRep(TimeRepresentation.NextLoad);
             }
-            nextLoad = selectedTimeRep == TimeRepresentation.NextLoad;
+
+            radioGroupRect.xMax = radioRect.xMax;
+            RegisterVirtualFocusable(TimeModeFocusName, radioGroupRect);
 
             var timeInputRect = new Rect(labelRect.x, radioRect.yMax + 5, rect.width, 30f);
 
@@ -328,6 +499,20 @@ namespace Reminders
             }
         }
 
+        private void SelectTimeRep(TimeRepresentation rep)
+        {
+            if (rep == TimeRepresentation.Absolute && selectedTimeRep != rep && fireOnTick != 0)
+            {
+                UpdateAbsoluteFieldsFromTicks(fireOnTick);
+            }
+            if (rep == TimeRepresentation.Relative && selectedTimeRep != rep && fireOnTick != 0)
+            {
+                UpdateRelativeFieldsFromTicks(fireOnTick);
+            }
+            selectedTimeRep = rep;
+            nextLoad = selectedTimeRep == TimeRepresentation.NextLoad;
+        }
+
         private void DoAbsoluteTime(Rect rect)
         {
             FWidgets.Label(rect, I18n.Translate("EditReminder.FireOn"), anchor: TextAnchor.MiddleLeft);
@@ -335,6 +520,7 @@ namespace Reminders
             var dayRect = rect;
             dayRect.x = rect.x + 60f;
             dayRect.width = 30f;
+            RegisterFocusable(NumericControlName(dayRect));
             Widgets.TextFieldNumeric(dayRect, ref dayValue, ref dayBuffer, 1, 15);
 
             var ofRect = dayRect;
@@ -359,6 +545,7 @@ namespace Reminders
             var yearRect = commaRect;
             yearRect.x = commaRect.xMax + 4f;
             yearRect.width = 60f;
+            RegisterFocusable(NumericControlName(yearRect));
             Widgets.TextFieldNumeric(yearRect, ref yearValue, ref yearBuffer);
 
             var atRect = commaRect;
@@ -369,6 +556,7 @@ namespace Reminders
             var hourRect = atRect;
             hourRect.x = atRect.xMax + 4f;
             hourRect.width = 30f;
+            RegisterFocusable(NumericControlName(hourRect));
             Widgets.TextFieldNumeric(hourRect, ref hourValue, ref hourBuffer, 0, 23);
 
             var offsetHours = RemindersGameComponent.VectorForTime.HasValue ? GenDate.TimeZoneAt(RemindersGameComponent.VectorForTime.Value.x) : 0;
@@ -392,6 +580,7 @@ namespace Reminders
             var dayRect = rect;
             dayRect.x += 60f;
             dayRect.width = 60f;
+            RegisterFocusable(NumericControlName(dayRect));
             Widgets.TextFieldNumeric(dayRect, ref daysFromNowValue, ref daysFromNowBuffer);
 
             var dayLabelRect = dayRect;
@@ -401,6 +590,7 @@ namespace Reminders
             var hourRect = dayLabelRect;
             hourRect.x = dayLabelRect.xMax + 4f;
             hourRect.width = 30f;
+            RegisterFocusable(NumericControlName(hourRect));
             Widgets.TextFieldNumeric(hourRect, ref hoursFromNowValue, ref hoursFromNowBuffer, 0, 23);
 
             var hourLabelRect = hourRect;
@@ -415,6 +605,7 @@ namespace Reminders
         {
 
             Widgets.CheckboxLabeled(rect, I18n.Translate("EditReminder.Recur"), ref recur);
+            RegisterVirtualFocusable(RecurFocusName, rect);
             if (recur)
             {
                 var timeInputRect = rect;
@@ -425,6 +616,7 @@ namespace Reminders
                 var dayRect = timeInputRect;
                 dayRect.x += 120f;
                 dayRect.width = 60f;
+                RegisterFocusable(NumericControlName(dayRect));
                 Widgets.TextFieldNumeric(dayRect, ref recurEveryDays, ref recurEveryDaysBuffer);
 
                 var dayLabelRect = dayRect;
@@ -434,6 +626,7 @@ namespace Reminders
                 var hourRect = dayLabelRect;
                 hourRect.x = dayLabelRect.xMax + 4f;
                 hourRect.width = 30f;
+                RegisterFocusable(NumericControlName(hourRect));
                 Widgets.TextFieldNumeric(hourRect, ref recurEveryHours, ref recurEveryHoursBuffer, 0, 23);
 
                 var hourLabelRect = hourRect;
@@ -446,6 +639,7 @@ namespace Reminders
         private void DoNextLoadRecurring(Rect rect)
         {
             Widgets.CheckboxLabeled(rect, I18n.Translate("EditReminder.Recur"), ref recur);
+            RegisterVirtualFocusable(RecurFocusName, rect);
             if (recur) {
                 var infoRect = rect;
                 infoRect.y = rect.yMax + 5;
@@ -476,6 +670,11 @@ namespace Reminders
             if (Widgets.ButtonText(saveRect, I18n.Translate("EditReminder.Save")))
             {
                 SaveAndClose();
+            }
+            focusOrder.Add(ButtonsFocusName);
+            if (virtualFocus == ButtonsFocusName)
+            {
+                Widgets.DrawHighlightSelected((buttonsOnSave ? saveRect : discardRect).ExpandedBy(2f));
             }
 
             GUI.color = _color;
